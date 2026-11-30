@@ -80,6 +80,49 @@ Figure 2 进一步拆成五个组件：
 - **(d) rLLM Frontend**：以 `vllm.platform_plugins` 注册的 plugin，继承并 override `Worker` / `ModelRunner`
 - **(e) rLLM Multi-Fidelity Backend**：三档硬件模型（profiling / analytical / microarchitecture）
 
+下面是我按 Figure 1(b) + Figure 2 重绘的全景图。论文原图把五个组件标成 (a)–(e)，但信息流是断的、靠箭头在几页间跳；我把它收成一个**带反压闭环**的单一视图——这正是我理解 rLLM 的关键：**它不是一条"trace 进去、延迟出来"的单向流水线，而是一个由虚拟时钟闭合的反馈系统**。
+
+```mermaid
+flowchart TB
+    subgraph DRV["(a) 驱动层"]
+        TRACE["Traffic Trace<br/>ShareGPT / Azure / 到达时间戳"]
+        RUNNER["Dynamic Benchmark Runner<br/>按虚拟时间注入请求"]
+        TRACE --> RUNNER
+    end
+
+    subgraph VLLM["(c)(d) vLLM 引擎（未修改）+ rLLM plugin"]
+        SCHED["Native Scheduler<br/>continuous batching / prefix cache / paged KV"]
+        FRONT["rLLM Frontend<br/>virtual Worker / ModelRunner（override）"]
+        INSTR["状态插桩 + 算子截取<br/>Request/Device State · Comp/Comm/Mem Ops"]
+        SCHED --> FRONT --> INSTR
+    end
+
+    subgraph BE["(e) 多保真后端"]
+        P["rLLM-P<br/>profile + MLP，算子级 <10%"]
+        A["rLLM-A<br/>Roofline 解析，20–40%"]
+        U["rLLM-μ<br/>FlashGPU-Sim 查表"]
+    end
+
+    subgraph CLK["(b) 闭环"]
+        VC["Virtual Clock<br/>集中式虚拟时间"]
+    end
+
+    RUNNER -->|"① 新请求"| SCHED
+    INSTR -->|"② execution trace（不回硬件执行）"| BE
+    P --> LAT["simulated target latency"]
+    A --> LAT
+    U --> LAT
+    LAT -->|"③ back-pressure"| VC
+    VC -->|"推进 tick + 注入时机"| RUNNER
+    VC -->|"当前虚拟时间"| SCHED
+    VC -.->|"吞吐 / TTFT / TPOT"| METRIC["指标聚合"]
+
+    classDef fb stroke:#d33,stroke-width:2px;
+    class VC,LAT fb;
+```
+
+> **我的理解**：整张图最该盯的是那条红色反压边（③）。传统仿真器算完延迟就结束了；rLLM 把延迟**喂回**调度器的虚拟时钟，于是调度器"感受"到排队与背压，下一批决策随之改变。speedup inflation 和 DSE 反转这两个结论，本质都是从这条反馈边里长出来的——**没有闭环，就只是给静态 trace 打了个延迟标签**。另一处值得注意：execution trace 明确"不回硬件执行"（论文原话），这是 zero-semantic-gap 里"gap"的真正边界——语义保真的是调度器，不是数值计算。
+
 ### 3.2 关键机制逐条拆
 
 **虚拟设备后端（zero-gap intercept）**
@@ -99,6 +142,28 @@ Figure 2 进一步拆成五个组件：
 - 执行一次 vLLM step → 后端返回 simulated target latency，虚拟时间按该延迟推进
 
 调度事件记在 step 起点，token 发射与请求完成记在 step 终点。这样所有指标都来自**单一自洽的虚拟时间**，捕获请求到达、原生调度决策、模拟延迟三者的交互。这个 closed-loop 的作用是"强制调度器体验真实的排队动态与瞬时请求压力"——这正是 speedup inflation 与 DSE 反转能够被测出来的机制基础。
+
+我把虚拟时钟的推进逻辑画成状态机（论文 Section 4.1 的文字描述）：
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle: 仿真启动
+    Idle --> Idle: 队列空 → idle jump<br/>到下一请求到达戳
+    Idle --> Step: 新请求注入 / 有待处理 step
+    Step --> Backend: 截取算子 trace
+    Backend --> Step: 返回 simulated target latency
+    Step --> Advance: 合成 total step latency<br/>= simulated + CPU/sw(~1%)
+    Advance --> Advance: 虚拟时间 += step latency<br/>记录 token 发射 / 请求完成
+    Advance --> Idle: 队列清空
+    Advance --> Step: 仍有活跃序列（decode 迭代）
+    note right of Advance
+        调度事件记在 step 起点
+        token/完成记在 step 终点
+        全系统只有这一条时间轴
+    end note
+```
+
+> **我的理解**：这个状态机里藏着一个容易被忽略的设计取舍——**idle jump 是"跳过"而非"逐 tick 空转"**。系统空闲时直接把时钟拨到下一个到达时刻，不模拟中间的空转周期。这让仿真很快，但也意味着 rLLM 对"空闲期的后台行为"（如 preemption、KV swap、功耗状态切换）是盲的。对吞吐/延迟指标无碍，但若有人想用它做能耗或抢占策略的 DSE，这里就是个坑——论文没提。
 
 **CPU/software latency 记账**
 论文明确：recurring 的 CPU 控制面开销（调度、KV 管理）计入，一次性 warm-up（进程启动、模型初始化）排除。宣称这部分"typically about 1% of end-to-end latency"，但**未给具体测量方法与数据**（维基式断言，见第九节）。
@@ -126,6 +191,24 @@ Figure 2 进一步拆成五个组件：
 | **rLLM-μ**（microarchitecture） | 接 FlashGPU-Sim，离线生成 cycle-accurate 样本，运行时查表+插值 | TTFT/TPOT MAPE 27.68–40.65% 区间内 | 离线仿真极贵（完整 serving 直接跑 cycle-level 不可行，故用查表） | 新型器件（CIM / NDP / 混合键合） |
 
 **论文自己划的一条重要界线**（Section 4.2，加分项）：profiling 后端的"算子级 <10%"与 Figure 4 的"端到端误差"是**两回事**——后者还包含延迟误差经在线调度与 batching 决策的传播放大。这句话很诚实，是本文少见的方法论自觉。
+
+三档后端本质是同一条"精度—成本"曲线上的三个点。我按论文的误差数字和定性成本画成下图（横轴精度、纵轴单次评估成本，位置为示意）：
+
+```mermaid
+quadrantChart
+    title 三档后端的精度—成本权衡（论文数据，位置示意）
+    x-axis "误差高/成本低" --> "误差低/成本高"
+    y-axis "评估便宜" --> "评估昂贵"
+    quadrant-1 "高保真·高成本"
+    quadrant-2 "低保真·高成本"
+    quadrant-3 "低保真·低成本"
+    quadrant-4 "高保真·低成本"
+    "rLLM-A 解析": [0.18, 0.15]
+    "rLLM-P 采样": [0.68, 0.55]
+    "rLLM-μ 微架构": [0.52, 0.90]
+```
+
+> **我的理解**：这张图暴露了论文叙事的一个巧妙之处——**rLLM 卖的不是某一档后端最强，而是"三档可插拔、按需切换"**。rLLM-P 落在"高保真·中成本"的甜点区，是默认选项；rLLM-A 便宜到能在 768 点 DSE 里粗筛；rLLM-μ 最贵但唯一能碰新器件（CIM/NDP）。值得注意的是 rLLM-μ 的精度**并不比 rLLM-P 高**（算子级查表误差更大），它存在的理由纯粹是"能建模 P 建不了的新硬件"——所以别把它理解成精度金字塔的顶端，它是**能力维度的补充，不是精度维度的升级**。
 
 ### 4.2 效率（Table 2，rLLM-P 相对真 vLLM 的 wall-clock 加速）
 
@@ -213,9 +296,78 @@ Figure 4 的图内标注里，Mean TTFT 出现了 `3.3 / 1117 / 3.5 / 2.6`，Mea
 
 括号内为论文定义的 `inflation = offline speedup / online speedup`。我按 31.0/6.8=4.56、24.8/6.9=3.59、8.4/4.8=1.75 重算，与论文的 4.5/3.6/1.8 一致。✓
 
+我把 Figure 6 的九组数字重画成对照图。左侧是静态离线评估报的加速比，右侧是接进 rLLM 在线 serving loop 后实测的加速比——**同一设计，QPS 越高掉得越狠**（inflation 标在箭头上）：
+
+```mermaid
+flowchart LR
+    subgraph OFF["📊 静态离线评估（加速比 vs CP）"]
+        direction TB
+        A1["BS=1<br/><b>31.0×</b>"]
+        A2["BS=4<br/><b>24.8×</b>"]
+        A3["BS=16<br/><b>8.4×</b>"]
+    end
+
+    subgraph Q1["在线 QPS=1"]
+        direction TB
+        B1["16.8×<br/><i>infl. 1.8×</i>"]
+        B2["17.5×<br/><i>infl. 1.4×</i>"]
+        B3["7.3×<br/><i>infl. 1.2×</i>"]
+    end
+    subgraph Q2["在线 QPS=2"]
+        direction TB
+        C1["8.1×<br/><i>infl. 3.8×</i>"]
+        C2["8.3×<br/><i>infl. 3.0×</i>"]
+        C3["5.2×<br/><i>infl. 1.6×</i>"]
+    end
+    subgraph Q4["在线 QPS=4"]
+        direction TB
+        D1["6.8×<br/><b>infl. 4.5×</b>"]
+        D2["6.9×<br/>infl. 3.6×"]
+        D3["4.8×<br/>infl. 1.8×"]
+    end
+
+    A1 --> B1 --> C1 --> D1
+    A2 --> B2 --> C2 --> D2
+    A3 --> B3 --> C3 --> D3
+
+    classDef worst fill:#f8d7da,stroke:#dc3545,stroke-width:2px;
+    class D1 worst;
+```
+
+> **我的理解**：这张图最刺眼的不是某一根柱，而是那个**塌陷的形状**——离线加速比是一条平线（同一设计在任何负载下都报 31×），在线却随 QPS 单调塌陷。这条平线正是静态评估的病根：**它假设加速比是硬件的固有属性，与负载无关**。rLLM 证明了加速比其实是"硬件 × 调度动态"的联合属性。BS16 那组（8.4×→4.8×）塌陷最缓，因为它离线时就已经被大 batch 的 queueing 稀释过一次了——**越是离线看起来朴素的设计，在线越"实诚"**。
+
 ### 6.3 机制解释（论文给的自洽故事）
 
 连续 batching 把 **compute-heavy 的 chunked prefill** 和 **memory-heavy 的 decode** 搅在同一个 scheduling step 里，抬高整体 compute-to-bandwidth ratio → 缓解了 CP 的带宽瓶颈 → 削弱了带宽专用 NDP 架构的优势。所以离线假设"prefill 与 decode 严格分离"时，NDP 看起来特别香；一旦混合，优势被侵蚀。且 **inflation 随 QPS 增大**——QPS=1 时 BS1 就有 1.8× 高估，QPS=4 时到 4.5×。
+
+这条因果链我画成两栏对照——左边是离线评估的"纯净世界"，右边是在线 serving 的真实世界，中间用 compute intensity 这个枢纽变量串起来：
+
+```mermaid
+flowchart LR
+    subgraph OFF["离线静态评估"]
+        O1["prefill / decode 严格分离"] --> O2["decode 纯 memory-bound<br/>带宽是唯一瓶颈"]
+        O2 --> O3["带宽专用 NDP 大显身手"]
+        O3 --> O4["加速比 31×"]
+    end
+
+    subgraph ON["在线 serving（rLLM）"]
+        N1["continuous batching<br/>prefill + decode 混合"] --> N2["queueing 延迟累积"]
+        N1 --> N3["compute intensity 抬高"]
+        N2 --> N4["CP 基线绝对延迟升高"]
+        N3 --> N5["CP 带宽瓶颈被缓解"]
+        N5 --> N6["NDP 的带宽优势被侵蚀"]
+        N4 --> N7["加速比塌陷至 6.8×"]
+        N6 --> N7
+    end
+
+    O4 -.->|"inflation 最高 4.5×"| N7
+    QPS["QPS ↑"] -.->|"混合更剧烈 / 排队更长"| N1
+
+    classDef key fill:#fff3cd,stroke:#d39e00,stroke-width:2px;
+    class N3,N5 key;
+```
+
+> **我的理解**：这条链里真正的"枢纽"是黄色的 **compute intensity 抬高**（N3）。它同时解释了两件事：为什么 NDP 优势被侵蚀（N5→N6），以及为什么第七章的最优配置要从堆带宽翻转成堆算力——**两篇 case study 其实是同一个物理机制的两面**。这也是我认为全文最值得带走的一点：静态评估的错不在"算得不准"，而在它把 workload 的 compute intensity 钉死在一个不真实的值上。QPS 那条虚线则说明 inflation 不是常数，而是负载的函数——所以任何单报一个 inflation 数字（包括本文的 4.5×）都只是某个工作点的切片。
 
 ### 6.4 审计
 
@@ -254,6 +406,30 @@ Figure 4 的图内标注里，Mean TTFT 出现了 `3.3 / 1117 / 3.5 / 2.6`，Mea
 收益：最高 **1.32× 吞吐**，相同负载下 mean E2E latency **降超 30%**，Pareto frontier 外移。
 
 **洞察**：Offline DSE 过度优化"孤立 decode 的 memory-bound 特性"，于是把带宽堆到 51.2 GB/s。但在线 continuous batching 把 prefill 混进来抬高了 compute intensity，于是正确选择是**用算力换带宽**——FPU 4→8、带宽 51.2→12.8。这直接挑战"LLM 推理 = memory-bound → 堆带宽"的常识，是全文最值得记住的结论。
+
+我把这个配置的"反转"画成对比图——注意两组配置是在同一面积/功耗预算内的重新分配（这是论文的前提，但没给数字验证，见 7.3）：
+
+```mermaid
+flowchart LR
+    subgraph O["Offline DSE 最优（QPS 无关）"]
+        O1["FPU<br/>4 个"] --- O2["频率<br/>800 MHz"] --- O3["带宽<br/>51.2 GB/s"]
+    end
+    subgraph S["Serving-aware DSE 最优"]
+        direction LR
+        S1["FPU<br/>8 个 ⬆"] --- S2["频率<br/>800 MHz"] --- S3["带宽<br/>12.8 GB/s ⬇"]
+    end
+    O ==>|"算力翻倍 / 带宽砍 4×"| S
+    S ==> R["吞吐最高 +1.32×<br/>mean E2E −30%+<br/>Pareto frontier 外移"]
+
+    classDef up fill:#d4edda,stroke:#28a745;
+    classDef down fill:#f8d7da,stroke:#dc3545;
+    class S1 up;
+    class S3 down;
+```
+
+> **我的理解**：这张图要看的不是"哪个配置更好"，而是**资源的流向**——绿色的 FPU 翻倍、红色的带宽砍 4×，是一次干净的"用算力换带宽"。它和第六章的 NDP 塌陷是同一个故事：当 continuous batching 把 compute intensity 抬高后，带宽不再是稀缺资源，算力才是。所以这两章合起来其实在喊同一句话——**"LLM 推理=内存瓶颈"这条十年代的常识，在在线 serving 的调度动态下失效了**。
+>
+> 但我要在这里挂一个问号（呼应 7.3）：这张图隐含"两组配置等面积等功耗"的前提，而论文**没给面积/功耗数字**。如果 8 个 FPU 其实更费面积，那就不是"免费的重分配"，而是"多花了硅换来的 1.32×"——结论的方向不变，但"免费午餐"的说法要打折。
 
 ### 7.3 审计
 

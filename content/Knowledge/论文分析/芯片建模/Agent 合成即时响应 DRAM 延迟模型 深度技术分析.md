@@ -320,6 +320,7 @@ flowchart TB
 
 ## 相关笔记
 
+- [[Knowledge/论文分析/芯片建模/IRRam 即时响应 DRAM 延迟模型 深度技术分析]] — **Opus 5.5 重新发现的 2021 手工模型**；读本文前先看它，才知道 agent 追平的天花板长什么样
 - [[Knowledge/论文分析/芯片建模/Ramulator 2.0 技术分析]] — 本文 oracle，同组同一作
 - [[Knowledge/论文分析/芯片建模/芯片性能建模与仿真深度综述]] — 本文补充的 agent 自动化合成路径
 - [[Knowledge/论文分析/芯片建模/gem5 技术分析]] — §6.1 泛化验证平台

@@ -266,7 +266,7 @@ flowchart TB
 
 1. 🔴 **可复现性**：承诺开源但当前无公开仓库；更根本的是 synthesis 依赖**闭源、会迭代的商业 LLM 版本**（Gemini 3.8 Flash / GPT-6 Astra / Opus 5.5）。即使开源 harness，几年后模型版本变化/下线，这组具体数字**无法复现**。这是"架构范式示范"而非"可直接复用的方法"。
 2. 🔴 **写建模未解决**：18.9% 的读贡献 33–47% 逐请求误差，3/4 模型有"写到达即计费"的系统性错误假设；PPT future work 自己把 "Write modeling, the biggest pain point" 列为第一条。0.15% 的 headline 只在 clean read / 低负载成立。
-3. ⚠️ **"最准"≈重新发明 IRRam**：Opus 5.5 结构与 2021 年手工模型 IRRam 趋同，只是多了写调度回放。agent 的价值是自动化 + 叠加试错，不是从零产生超越人类的架构洞见。
+3. ⚠️ **"最准"≈重新发明 IRRam**：Opus 5.5 结构与 2021 年手工模型 [[Knowledge/论文分析/芯片建模/IRRam 即时响应 DRAM 延迟模型 深度技术分析|IRRam]] 趋同，只是多了写调度回放。agent 的价值是自动化 + 叠加试错，不是从零产生超越人类的架构洞见。
 4. ⚠️ **"generic/configurable"有例外**：DeepSeek 硬编码 DDR5 几何与地址位，换配置误差翻倍（0.68%→2.05%）；HBM4 单 bus 建模与真双 pseudo-channel 不符，靠测试负载低带宽（≤8.9% peak）掩盖。
 5. ⚠️ **成本对比缺人工基线**：80× 是 LLM 之间的成本比；没和"人类专家手搓一个模型"的工时对比，也没计 oracle 仿真评测开销与订阅制"估算成本"的水分。
 6. ⚠️ **消融暴露死代码与误差抵消**：3 个机制完全 inert；删 1 个机制让核心周期误差 1.54%→0.65% 却让 22/24 workload 逐请求误差变差——headline 精度需配合 MAEReq 读。
@@ -284,7 +284,7 @@ flowchart TB
 | [[Knowledge/论文分析/芯片建模/芯片性能建模与仿真深度综述]] | 本文补上"**LLM agent 自动合成模型**"这一此前空白的建模路径 |
 | [[Knowledge/论文分析/推理系统/LLM-Emu 技术分析]] | 同为"白盒/可审计"取向，但那是 profile-driven 无 GPU 仿真 vLLM，本文是 agent 合成 DRAM 延迟模型 |
 | [[Knowledge/论文分析/推理系统/rLLM 服务感知硬件评估仿真 深度技术分析]] | 同样强调"headline 精度要看分项"（那里是 TPOT，这里是写），审计方法同源 |
-| IRRam（Eyerman+ CAL'21，无独立笔记） | **Opus 5.5 重新发现的手工基线**：说明 agent 上限目前≈专家设计+试错 |
+| [[Knowledge/论文分析/芯片建模/IRRam 即时响应 DRAM 延迟模型 深度技术分析]]（Eyerman+ CAL'21） | **Opus 5.5 重新发现的手工基线**：说明 agent 上限目前≈专家设计+试错 |
 | Li & Jacob 决策树/随机森林、Feldmann 等 NN（无笔记） | 学习式 DRAM 模型的前作；本文的区别是**白盒可读 C++** 而非黑盒 |
 
 > **公式化定位**：
